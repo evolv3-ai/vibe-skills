@@ -1,321 +1,240 @@
 ---
 name: cloudflare-cli
 description: |
-  Manage Cloudflare DNS records and zones from the terminal with the cf CLI (coollabsio/cloudflare-cli). Full DNS CRUD, zone listing, filtered queries, proxied record toggling, and JSON output for scripting.
+  Manage Cloudflare from the terminal with the official cf CLI (npm package `cf`, beta) — DNS records, zones, Workers, KV, R2, D1 and the rest of the Cloudflare API, with OAuth or API-token auth, intent-based command search, dry-run, and JSON output. Also covers the older coollabs `cf` DNS tool, which shares the binary name.
 
-  Use when: managing DNS records via CLI, listing Cloudflare zones, creating/updating/deleting DNS records, automating Cloudflare DNS workflows, or troubleshooting zone-scoped token permission errors, "cf: command not found", config file issues.
+  Use when: installing or updating the Cloudflare CLI, authenticating cf, managing DNS records or zones via CLI, finding the right cf command for a Cloudflare task, scripting Cloudflare API calls, or troubleshooting "Not logged in", wrong `cf` on PATH, `cf dns create` / `cf auth save` not found, Node version errors.
 ---
 
 # Cloudflare CLI (cf)
 
-## Quick Start (3 Minutes)
+Two unrelated tools install a binary named `cf`. Identify which one you have before running anything.
 
-### 1. Install
+| | Official Cloudflare `cf` | coollabs `cf` |
+|---|---|---|
+| Source | npm package `cf` (github.com/cloudflare/cf) | Go, github.com/coollabsio/cloudflare-cli |
+| Scope | Whole Cloudflare API + Workers project tooling | DNS records and zones only |
+| Version output | `1.0.0-beta.N` | `0.0.x` |
+| Auth | `cf auth login` (OAuth) or `CLOUDFLARE_API_TOKEN` | `cf auth save <token>` |
+| Aliases | `cloudflare` | often `cloudflare-cli` / `cloudflare-cli.exe` |
 
-```bash
-# Linux/macOS (global)
-curl -fsSL https://raw.githubusercontent.com/coollabsio/cloudflare-cli/main/scripts/install.sh | bash
-
-# Linux/macOS (user, no sudo)
-curl -fsSL https://raw.githubusercontent.com/coollabsio/cloudflare-cli/main/scripts/install.sh | bash -s -- --user
-
-# Via Go
-go install github.com/coollabsio/cloudflare-cli@latest
-
-# From source
-git clone https://github.com/coollabsio/cloudflare-cli.git
-cd cloudflare-cli && go build -o cf .
-```
-
-**Windows**: Download the binary from [GitHub Releases](https://github.com/coollabsio/cloudflare-cli/releases) or build from source with `go build -o cf.exe .`
-
-### 2. Authenticate
-
-Create an API token in Cloudflare Dashboard → My Profile → API Tokens with permissions:
-- **Zone:Read** (listing zones)
-- **DNS:Read** (viewing records)
-- **DNS:Edit** (creating/updating/deleting records)
+### Which cf is this?
 
 ```bash
-# Save token to config (recommended)
-cf auth save <YOUR_API_TOKEN>
-
-# Verify connection
-cf auth verify
+command -v cf && cf --version
 ```
 
-### 3. First Commands
+- Prints `1.0.0-beta.N` and `cf auth whoami` exists → official CLI. **This file applies.**
+- `cf version` (no dashes) works and `cf auth verify` exists → coollabs tool. **Read `references/coollabs-cf.md` instead**; nothing below applies.
+
+If both are installed, PATH order decides which `cf` runs. Call the other by full path.
+
+---
+
+## Install / Update
+
+Requires Node.js 22 or newer.
+
+```bash
+npm install -g cf@latest     # install or update
+cf --version
+```
+
+The CLI is in beta and the command surface is generated from Cloudflare's OpenAPI release, so commands change between betas. Update before trusting older notes, and check `npm view cf version` for the current release.
+
+Optional shell completions: `cf complete bash >> ~/.bashrc` (also zsh/fish).
+
+## Authenticate
+
+Credentials resolve in this order:
+
+1. `CLOUDFLARE_API_TOKEN` environment variable
+2. OAuth profile: `--profile <name>`, else the nearest directory binding, else the default profile (refreshed automatically)
+
+```bash
+cf auth login                 # default profile, OAuth device flow, opens a browser
+cf auth login --no-browser    # print the link instead (SSH / headless / WSL without a browser)
+cf auth whoami                # JSON: {"authenticated": true|false, ...}
+cf auth logout
+```
+
+`cf auth login` is interactive — an agent cannot complete it. Ask the user to run it, or use a token for unattended work:
+
+```bash
+CLOUDFLARE_API_TOKEN="$(secrets CLOUDFLARE_API_TOKEN)" cf zones list
+```
+
+Pass the token inline per command or export it in the current shell only. Never write it to a file inside a skill folder.
+
+### Named profiles (multiple accounts)
+
+```bash
+cf auth create work           # create or re-authenticate a named profile
+cf auth list
+cf auth activate work .       # bind profile to a directory (applies to subdirectories)
+cf auth deactivate .
+cf auth delete work
+cf zones list --profile work  # one-off override
+```
+
+## Discover commands (do this instead of guessing)
+
+Commands follow `cf <product> [group…] <operation>`. There are ~100 products, so search by intent rather than walking `--help` trees:
+
+```bash
+cf cli search "create a dns record"     # five JSON matches: command + summary
+cf dns records create --help            # flags for the chosen command
+cf schema dns records create            # HTTP method, path, params for the API call
+cf schema --list                        # every available schema
+```
+
+Keep search queries generic: describe the action and resource type only. Do not put domains, account IDs, emails, or tokens in a `cf cli search` query.
+
+## Zones
 
 ```bash
 cf zones list
-cf dns list example.com
-cf dns create example.com -t A -n www -c 192.0.2.1 --proxied
+cf zones list --name example.com
+cf zones list --status active --per-page 50
+cf zones get -z example.com
 ```
+
+Zone-scoped commands take the zone from `-z/--zone` (zone ID or domain name) or the `CLOUDFLARE_ZONE_ID` environment variable. The zone is a flag, not a positional argument.
+
+## DNS records
+
+Records live under `cf dns records`, not directly under `cf dns`.
+
+```bash
+# List / filter
+cf dns records list -z example.com
+cf dns records list -z example.com --type A
+cf dns records list -z example.com --name www.example.com
+cf dns records list -z example.com --name-contains api --type CNAME
+cf dns records list -z example.com --comment-contains production
+
+# One record
+cf dns records get <dns-record-id> -z example.com
+```
+
+Create, edit and update take the record as a JSON `--body` — there are no `--type/--name/--content` flags on writes:
+
+```bash
+# Create
+cf dns records create -z example.com \
+  --body '{"type":"A","name":"www","content":"192.0.2.1","proxied":true,"ttl":1,"comment":"Production web"}'
+
+# Partial change (PATCH) — only the fields you send
+cf dns records edit <dns-record-id> -z example.com --body '{"content":"192.0.2.2"}'
+
+# Full overwrite (PUT) — send the whole record
+cf dns records update <dns-record-id> -z example.com \
+  --body '{"type":"A","name":"www","content":"192.0.2.2","proxied":true,"ttl":1}'
+
+# Delete (prompts; --force skips the prompt in scripts)
+cf dns records delete <dns-record-id> -z example.com
+```
+
+`ttl: 1` means automatic. `proxied` is only valid for A, AAAA and CNAME. A/AAAA cannot share a name with a CNAME.
+
+Bulk and migration: `cf dns records batch`, `export` (BIND zone file to stdout), `import`, `scan`.
+
+### Preview before writing
+
+Every API command accepts `--dry-run`, which prints the method, URL and body without sending it:
+
+```bash
+cf dns records create -z example.com --dry-run \
+  --body '{"type":"CNAME","name":"blog","content":"example.com","proxied":true}'
+```
+
+Run the dry-run first for any create, edit, update or delete, then repeat without the flag.
+
+## Output and scripting
+
+API results are pretty-printed JSON on stdout — there is no `--output` flag and no table mode. Status and progress messages go to stderr.
+
+```bash
+cf dns records list -z example.com | jq -r '.[] | "\(.id)\t\(.type)\t\(.name)\t\(.content)"'
+cf dns records list -z example.com --name www.example.com --type A | jq -r '.[0].id'
+```
+
+Inspect the JSON shape once before writing a `jq` filter; result envelopes can differ by command and by beta. Use `-q/--quiet` to suppress non-essential output and `NO_COLOR=1` to disable styling in logs.
+
+## Beyond DNS
+
+The same CLI covers Workers and the rest of the platform. Find the exact command with `cf cli search`; common entry points:
+
+| Area | Entry point |
+|---|---|
+| Workers project | `cf init`, `cf dev`, `cf build`, `cf deploy` |
+| Storage | `cf kv`, `cf r2`, `cf d1`, `cf queues`, `cf vectorize`, `cf hyperdrive` |
+| Pages | `cf pages` |
+| Zero Trust / tunnels | `cf zero-trust`, `cf access` |
+| Security / rules | `cf firewall`, `cf rulesets`, `cf rules` |
+| Account | `cf accounts`, `cf billing`, `cf user` |
+
+`--local` runs supported KV, D1 and R2 commands against local simulated state instead of the live account.
+
+`wrangler` and `cloudflared` remain separate tools. Use them where a project already depends on them; do not assume `cf` has replaced a specific wrangler workflow without checking `cf cli search`.
 
 ---
 
-## Authentication
+## Critical rules
 
-Three methods, in priority order (higher overrides lower):
+### Always
 
-### 1. Config File (Recommended)
+- Run the "Which cf is this?" check on a machine you have not used before.
+- Confirm auth with `cf auth whoami` before the first API call.
+- Use `cf cli search` then `--help` to confirm a command exists in the installed beta.
+- `--dry-run` every write, and look up the record ID with `list` before `edit`, `update` or `delete`.
+- Put a `comment` in the body of records you create.
 
-```bash
-cf auth save <token>
-# Saves to ~/.cloudflare/config.yaml
-```
+### Never
 
-Config file contents:
-```yaml
-api_token: your-api-token-here
-output_format: table
-```
+- Mix syntax between the two tools (`cf dns create -t A …` and `cf auth save` are coollabs-only).
+- Use `update` for a one-field change — it overwrites the whole record. Use `edit`.
+- Pass `--force` on `delete` unless the record ID came from a lookup in the same script.
+- Put identifying values (domains, IDs, tokens) into `cf cli search` queries.
+- Paste API tokens into commands that land in shell history; read them from the secrets backend.
 
-### 2. Environment Variables
+### Command corrections
 
-```bash
-export CLOUDFLARE_API_TOKEN=your-api-token
-# OR
-export CF_API_TOKEN=your-api-token
-```
+| Wrong | Right |
+|---|---|
+| `cf dns list example.com` | `cf dns records list -z example.com` |
+| `cf dns create … -t A -n www -c 1.2.3.4` | `cf dns records create -z … --body '{"type":"A",…}'` |
+| `cf auth save <token>` / `cf auth verify` | `CLOUDFLARE_API_TOKEN=…` / `cf auth whoami` |
+| `cf login`, `cf whoami` | `cf auth login`, `cf auth whoami` |
+| `-o json`, `--output json`, `--json` | nothing — output is already JSON |
+| `cf update` (self-update) | `npm install -g cf@latest` |
+| `cf version` | `cf --version` |
 
-### 3. Legacy API Key
-
-```bash
-export CLOUDFLARE_API_KEY=your-api-key
-export CLOUDFLARE_API_EMAIL=your-email
-```
-
-**Priority**: Environment variables override config file values.
-
-### Required Token Permissions
-
-| Permission | Scope | Required For |
-|-----------|-------|-------------|
-| Zone:Read | All zones (recommended) | `cf zones list`, zone name resolution |
-| DNS:Read | Target zones | `cf dns list`, `cf dns get`, `cf dns find` |
-| DNS:Edit | Target zones | `cf dns create`, `cf dns update`, `cf dns delete` |
-
-**CRITICAL**: Zone-scoped tokens (restricted to specific zones) cannot list zones or resolve zone names to IDs. See [Known Issues](#known-issues-prevention).
+More patterns: `references/correction-rules.md`.
 
 ---
 
-## Zone Management
+## Troubleshooting
 
-```bash
-cf zones list                            # List all zones in account
-cf zones get example.com                 # Get zone details by name
-cf zones get 023e105f4ecef8ad9ca31a...   # Get zone details by ID
-```
+| Symptom | Cause | Fix |
+|---|---|---|
+| `"authenticated": false, "error": "Not logged in"` | No token in env and no OAuth profile | `cf auth login`, or set `CLOUDFLARE_API_TOKEN` |
+| Unknown command `auth save`, `dns create`, `dns list` | Official `cf` given coollabs syntax | Use the commands in this file |
+| Unknown command `auth login`, `dns records` | coollabs `cf` is first on PATH | `command -v cf`; call the npm one by path or fix PATH order |
+| Node version error on start | Node older than 22 | Upgrade Node, reinstall with `npm install -g cf@latest` |
+| Command from older notes no longer exists | Beta surface regenerated | `cf cli search "<task>"` |
+| Wrong account's zones returned | A directory profile binding or `CLOUDFLARE_API_TOKEN` is overriding the default | `cf auth whoami`, `cf auth list`, unset the env var or pass `--profile` |
+| 403 on a write with a token | Token lacks the permission (DNS writes need Zone → DNS → Edit) | Reissue the token with the needed permission, or use OAuth |
 
-Both zone names and zone IDs are accepted in all commands.
+## Global flags
 
----
+| Flag | Purpose |
+|---|---|
+| `-z, --zone` | Zone ID or domain name (overrides `CLOUDFLARE_ZONE_ID`) |
+| `--profile` | Use a specific auth profile |
+| `-q, --quiet` | Suppress non-essential output |
+| `--local` | Use local resource simulations |
+| `--persist-to` | Directory for local persisted state (default `~/.config/cloudflare/state`) |
+| `-m, --mode` | Mode used to evaluate project configuration |
 
-## DNS Record Management
-
-### List Records
-
-```bash
-cf dns list <zone>                           # All records
-cf dns list <zone> --type A                  # Filter by type
-cf dns list <zone> --type A -t CNAME         # Multiple types
-cf dns list <zone> --name www                # Filter by name
-cf dns list <zone> --search "production"     # Search in comments/content
-cf dns list <zone> -t A -n www              # Combined filters
-```
-
-### Get Record Details
-
-```bash
-cf dns get <zone> <record-id>
-```
-
-### Create Records
-
-```bash
-# A record
-cf dns create <zone> -t A -n www -c 192.0.2.1
-
-# CNAME with proxy
-cf dns create <zone> -t CNAME -n blog -c example.com --proxied
-
-# MX with priority
-cf dns create <zone> -t MX -n mail -c mail.example.com --priority 10
-
-# TXT record
-cf dns create <zone> -t TXT -n _acme -c "verification-string"
-
-# A record with comment
-cf dns create <zone> -t A -n api -c 192.0.2.10 --comment "Production API"
-```
-
-**Create flags:**
-
-| Flag | Short | Required | Purpose |
-|------|-------|----------|---------|
-| `--type` | `-t` | Yes | Record type (A, AAAA, CNAME, MX, TXT, etc.) |
-| `--name` | `-n` | Yes | Record name (subdomain or @) |
-| `--content` | `-c` | Yes | Record value (IP, hostname, text) |
-| `--ttl` | | No | TTL in seconds (default: 1 = auto) |
-| `--proxied` | | No | Route through Cloudflare CDN (boolean) |
-| `--priority` | | No | Priority (MX, SRV records) |
-| `--comment` | | No | Record comment/note |
-
-### Update Records
-
-```bash
-cf dns update <zone> <record-id> --content 192.0.2.2
-cf dns update <zone> <record-id> --proxied
-cf dns update <zone> <record-id> --proxied=false
-cf dns update <zone> <record-id> --comment "Updated comment"
-cf dns update <zone> <record-id> --comment ""           # Clear comment
-cf dns update <zone> <record-id> -t A -n newname -c 192.0.2.3  # Multiple fields
-```
-
-Update accepts the same flags as create. Only specified flags are changed.
-
-### Delete Records
-
-```bash
-cf dns delete <zone> <record-id>
-```
-
-### Find Records
-
-```bash
-cf dns find <zone> --name www --type A
-cf dns find <zone> -n api -t A
-cf dns find <zone> --type MX
-```
-
-`find` returns matching records. Useful for scripting when you need to look up a record ID before updating or deleting.
-
----
-
-## Configuration
-
-```bash
-cf config set <key> <value>    # Set configuration value
-cf config get <key>            # Get configuration value
-cf config list                 # List all settings
-```
-
-**Available keys:**
-
-| Key | Values | Default | Purpose |
-|-----|--------|---------|---------|
-| `output_format` | `table`, `json` | `table` | Default output format |
-
----
-
-## Output Formats & Scripting
-
-```bash
-cf dns list example.com                  # Table (default, human-readable)
-cf dns list example.com --output json    # JSON for automation
-cf dns list example.com -o json          # Short flag
-
-# Set JSON as default
-cf config set output_format json
-
-# Pipe to jq for filtering
-cf dns list example.com -o json | jq '.[].name'
-
-# Extract record IDs
-cf dns list example.com -o json | jq -r '.[].id'
-```
-
----
-
-## Critical Rules
-
-### Always Do
-
-- Verify auth before first use: `cf auth verify`
-- Use `--output json` for scripting and piping to jq
-- Use zone IDs (not names) with zone-scoped tokens
-- Include `--comment` on records for documentation
-- Test DNS changes on staging zones before production
-
-### Never Do
-
-- Use zone-scoped tokens with `cf zones list` (will fail with permission error)
-- Store API tokens in shell history — use `cf auth save` instead
-- Delete records without confirming the record ID first (`cf dns find` or `cf dns get`)
-- Assume `--proxied` is safe for all record types (only works with A, AAAA, CNAME)
-
-### Command Name Corrections
-
-Claude has limited training data for cf CLI (released Dec 2024). Common hallucinations:
-
-- Binary is `cf`, NOT `cloudflare` or `cloudflare-cli`
-- `cf zones list` NOT `cf zone list` (plural "zones")
-- `cf dns create` NOT `cf dns add`
-- `cf dns delete` NOT `cf dns remove`
-- `cf auth save <token>` NOT `cf auth login` or `cf login`
-- `--output json` / `-o json` NOT `--format json` or `--json`
-- Zone is a positional arg: `cf dns list example.com` NOT `cf dns list --zone example.com`
-
-For complete correction patterns, see `references/correction-rules.md`.
-
----
-
-## Known Issues Prevention
-
-This skill prevents **3** documented issues:
-
-### Issue #1: Zone-Scoped Token Permission Error
-
-**Error**: Permission error when using `cf zones list` or resolving zone names
-**Cause**: API token restricted to specific zones cannot list all zones or resolve names to IDs
-**Prevention**: Either grant "All zones" read permission, or use zone IDs directly:
-```bash
-# Instead of zone name (fails with scoped token):
-cf dns list example.com
-
-# Use zone ID (always works):
-cf dns list 023e105f4ecef8ad9ca31a8b...
-```
-
-### Issue #2: Config File Not Found on Windows
-
-**Error**: Config file not found or auth not persisting
-**Cause**: `~/.cloudflare/` directory doesn't exist on Windows
-**Prevention**: Ensure directory exists before saving auth:
-```bash
-mkdir -p ~/.cloudflare
-cf auth save <token>
-```
-Windows config location: `%USERPROFILE%\.cloudflare\config.yaml`
-
-### Issue #3: "cf: command not found" After Install
-
-**Error**: `cf: command not found` after running install script
-**Cause**: Binary not on PATH or installed to unexpected location
-**Prevention**: Check install location and add to PATH:
-```bash
-# Check if binary exists
-which cf || ls /usr/local/bin/cf || ls ~/bin/cf
-
-# User install adds to ~/bin — ensure it's on PATH
-export PATH="$HOME/bin:$PATH"
-```
-
----
-
-## Self-Update
-
-```bash
-cf update    # Download and install latest version
-cf version   # Show current version
-```
-
----
-
-## Global Flags Reference
-
-| Flag | Short | Purpose |
-|------|-------|---------|
-| `--config` | | Path to config file (default: `~/.cloudflare/config.yaml`) |
-| `--output` | `-o` | Output format: `table` (default) or `json` |
+Verified against `cf` 1.0.0-beta.13.
