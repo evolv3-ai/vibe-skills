@@ -25,7 +25,7 @@ Local machine administration, remote infrastructure provisioning, and applicatio
 | coolify-cli | Coolify CLI reference and workflows |
 | kasm | Container-based VDI (browser streaming) |
 | openclaw | AI gateway (multi-LLM, multi-channel messaging) |
-| cloudflare-cli | Cloudflare DNS management |
+| cloudflare-cli | Official Cloudflare `cf` CLI (DNS, zones, full API) + coollabs `cf` legacy reference |
 
 **Commands**: `/install`, `/setup-profile`, `/mcp-bot`, `/skills-bot`, `/troubleshoot`, `/provision`, `/deploy`, `/server-status`
 
