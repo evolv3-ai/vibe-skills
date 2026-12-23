@@ -5,6 +5,16 @@
 
 This repo is the development workspace for evolv3ai's Claude Code agent skills. It contains two plugins — `admin-devops` (operational skills) and `tools` (standalone utilities).
 
+## Maintenance Mode
+
+This repo is in maintenance mode. Its successor is DevAdmin: https://github.com/evolv3-ai/devadmin-skills
+
+- **Accepted here:** security fixes and critical operational fixes to existing capabilities.
+- **Goes to `devadmin-skills` instead:** new skills, commands, agents and capabilities, and redesigns of existing ones.
+- Existing capabilities stay available here until their DevAdmin replacements meet the migration criteria.
+
+If a request falls outside this scope, say so and confirm with the repo owner before making the change here. The "Adding a ..." sections below describe the repo's conventions; they don't override this scope.
+
 ## Directory Structure
 
 ```
