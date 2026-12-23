@@ -157,6 +157,10 @@ secrets --edit
 # Save and close editor
 ```
 
+### Add or update secrets from a file
+
+`secrets --encrypt FILE` (`secrets.ps1 -Encrypt FILE`) merges into an existing vault: keys in the file are added or updated, all others are kept. The previous vault is saved as `vault.age.bak-<timestamp>`. It refuses, leaving the vault unchanged, if the vault cannot be decrypted or the file would blank a stored value. To remove a key, use `secrets --edit`.
+
 ### Encrypt from scratch
 
 ```bash
