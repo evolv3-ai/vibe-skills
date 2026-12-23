@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression test: `secrets --encrypt` / `secrets.ps1 -Encrypt` must never drop
-# keys that are already in the vault.
+# keys that are already in the vault. Same for the migrate-to-vault scripts.
 #
 # Usage: test-secrets-encrypt.sh [bash|pwsh|winps]...   (default: bash, plus pwsh if installed)
 #   winps = Windows PowerShell 5.1 with the Windows age.exe, run from WSL
@@ -27,6 +27,16 @@ encrypt() { # input-file; runs the script under test
              powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$T/secrets.ps1")" -Encrypt "$(wslpath -w "$1")" ;;
   esac >"$T/out.log" 2>&1 </dev/null
 }
+migrate() { # migrates $T/.env. HOME is redirected so the real satellite .env is never seen
+  case "$MODE" in
+    bash)  HOME="$T" ADMIN_ROOT="$T" AGE_KEY_PATH="$T/key.txt" "$SCRIPTS/migrate-to-vault.sh" ;;
+    pwsh)  HOME="$T" ADMIN_ROOT="$T" AGE_KEY_PATH="$T/key.txt" pwsh -NoProfile -File "$SCRIPTS/migrate-to-vault.ps1" ;;
+    winps) ADMIN_ROOT="$T" AGE_KEY_PATH="$T/key.txt" WSLENV="ADMIN_ROOT/p:AGE_KEY_PATH/p" \
+             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \
+             'Set-Variable HOME $env:ADMIN_ROOT -Force; & "$env:ADMIN_ROOT\migrate-to-vault.ps1"; exit $LASTEXITCODE' ;;
+  esac >"$T/out.log" 2>&1 </dev/null
+}
+env_has() { tr -d '\r' <"$T/.env" | grep -q "$1"; }
 vault() { age -d -i "$T/key.txt" "$T/vault.age"; }
 value_is() { [[ "$(vault | grep "^$1=" )" == "$1=$2" ]]; }
 key_count() { [[ "$(vault | grep -c '^[^#=]*=')" == "$1" ]]; }
@@ -42,7 +52,7 @@ run_mode() {
     local wintmp
     wintmp="$(wslpath "$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')")"
     T="$(mktemp -d "$wintmp/secrets test.XXXXXX")"
-    cp "$SCRIPTS/secrets.ps1" "$T/"
+    cp "$SCRIPTS/secrets.ps1" "$SCRIPTS/migrate-to-vault.ps1" "$T/"
   else
     T="$(mktemp -d "${TMPDIR:-/tmp}/secrets test.XXXXXX")"
   fi
@@ -101,6 +111,28 @@ run_mode() {
   cp "$T/key.good" "$T/key.txt"
   check "refusals leave no backups" test "$(backups)" = "$n"
   check "no temp files left" no_leftovers
+
+  local before; before="$(vault | grep -c '^[^#=]*=')"
+  printf 'ADMIN_DEVICE=box\nMIGRATED=secret-m\n' >"$T/.env"
+  check "migrate succeeds with an existing vault" migrate
+  check "migrate keeps existing keys" key_count "$((before + 2))"
+  check "migrate adds the new key" value_is MIGRATED secret-m
+  check "migrate backs up the vault" test "$(backups)" = "$((n + 1))"
+  check "manifest keeps non-secret values" env_has '^ADMIN_DEVICE=box$'
+  check "manifest lists secret keys without values" env_has '^MIGRATED= *# in vault$'
+  check "manifest has no secret value" bash -c '! grep -q secret-m "$1"' _ "$T/.env"
+
+  SUM="$(cksum <"$T/vault.age")"
+  local envsum; envsum="$(cksum <"$T/.env")"
+  if migrate; then check "re-running on the manifest is refused" false
+  else check "re-running on the manifest is refused" true; fi
+  check "vault untouched after re-run" unchanged
+  check ".env untouched after re-run" test "$(cksum <"$T/.env")" = "$envsum"
+
+  rm "$T/vault.age"
+  printf 'ADMIN_DEVICE=box\nFRESH=1\n' >"$T/.env"
+  check "migrate creates a vault when none exists" migrate
+  check "fresh vault has the source keys" key_count 2
 }
 
 for tool in age age-keygen; do

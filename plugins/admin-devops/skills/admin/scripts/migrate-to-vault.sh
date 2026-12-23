@@ -5,7 +5,7 @@
 # Usage: migrate-to-vault.sh [SOURCE_ENV]
 #
 # If no SOURCE_ENV given, uses $ADMIN_ROOT/.env
-# Creates vault at $ADMIN_ROOT/vault.age
+# Creates vault at $ADMIN_ROOT/vault.age, or merges into it if it exists
 # Optionally enables ADMIN_VAULT=enabled in satellite .env
 # =============================================================================
 
@@ -87,23 +87,19 @@ log_ok "Source file: $SOURCE_ENV ($SECRET_COUNT entries)"
 # --- Step 4: Encrypt ---
 log_info "Encrypting to vault..."
 
-PUBLIC_KEY=$(age-keygen -y "$AGE_KEY")
-age -e -r "$PUBLIC_KEY" -a -o "$VAULT_FILE" "$SOURCE_ENV"
-chmod 600 "$VAULT_FILE"
+# secrets --encrypt merges into an existing vault, backs it up and verifies the
+# result. It fails without changing anything if stored keys would be lost.
+SECRETS_CMD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/secrets"
+if ! ADMIN_ROOT="$ADMIN_ROOT" AGE_KEY_PATH="$AGE_KEY" "$SECRETS_CMD" --encrypt "$SOURCE_ENV"; then
+    log_error "Encryption failed. Vault and source .env not changed."
+    exit 1
+fi
 
-log_ok "Vault created: $VAULT_FILE"
+log_ok "Vault written and verified: $VAULT_FILE"
 
-# --- Step 5: Verify round-trip ---
-log_info "Verifying round-trip integrity..."
-
-DIFF_OUTPUT=$(diff <(age -d -i "$AGE_KEY" "$VAULT_FILE" 2>/dev/null) "$SOURCE_ENV" 2>&1 || true)
-
-if [[ -z "$DIFF_OUTPUT" ]]; then
-    log_ok "Round-trip verification PASSED (decrypt matches original)"
-else
-    log_error "Round-trip verification FAILED!"
-    echo "$DIFF_OUTPUT"
-    log_warn "Vault may be corrupted. Source .env NOT deleted."
+# --- Step 5: Read back for the manifest ---
+if ! VAULT_TEXT=$(age -d -i "$AGE_KEY" "$VAULT_FILE") || [[ -z "$VAULT_TEXT" ]]; then
+    log_error "Could not read the vault back. Source .env not changed."
     exit 1
 fi
 
@@ -177,7 +173,7 @@ MANIFEST_FILE="${SOURCE_ENV}.manifest"
             # Secret: show key, empty value, comment
             printf '%-45s # in vault\n' "${key}="
         fi
-    done < <(age -d -i "$AGE_KEY" "$VAULT_FILE" 2>/dev/null)
+    done <<< "$VAULT_TEXT"
 } > "$MANIFEST_FILE"
 
 # Replace original .env with manifest
@@ -188,7 +184,7 @@ log_info "All keys visible. Secret values stored only in vault.age"
 # --- Done ---
 echo ""
 echo -e "${GREEN}=== Migration Complete ===${NC}"
-echo "Vault:     $VAULT_FILE ($SECRET_COUNT secrets)"
+echo "Vault:     $VAULT_FILE ($SECRET_COUNT from source)"
 echo "Manifest:  $SOURCE_ENV (keys visible, secrets empty)"
 echo "Key:       $AGE_KEY"
 echo ""
