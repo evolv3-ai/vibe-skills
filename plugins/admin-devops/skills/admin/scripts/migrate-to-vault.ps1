@@ -4,6 +4,7 @@
     Migrate plaintext .env to age-encrypted vault
 .DESCRIPTION
     Encrypts $ADMIN_ROOT\.env to $ADMIN_ROOT\vault.age using age encryption.
+    Merges into the vault if it already exists.
     Verifies round-trip integrity and optionally enables ADMIN_VAULT in satellite .env.
 .PARAMETER SourceEnv
     Path to plaintext .env file (default: $ADMIN_ROOT\.env)
@@ -18,8 +19,25 @@ param(
     [string]$SourceEnv
 )
 
-$AgeKey = Join-Path $HOME ".age\key.txt"
 $SatelliteEnv = Join-Path $HOME ".admin\.env"
+
+# Resolve the age key the same way secrets.ps1 does
+function Resolve-AgeKey {
+    if ($env:AGE_KEY_PATH) { return $env:AGE_KEY_PATH }
+    if (Test-Path $SatelliteEnv) {
+        $match = Select-String -Path $SatelliteEnv -Pattern "^AGE_KEY_PATH=(.+)$" | Select-Object -First 1
+        if ($match) {
+            $keyPath = $match.Matches.Groups[1].Value
+            if ($keyPath -match '^/mnt/([a-z])/(.+)$') {
+                $keyPath = "$($matches[1].ToUpper()):\$($matches[2] -replace '/', '\')"
+            }
+            return $keyPath
+        }
+    }
+    return Join-Path $HOME ".age\key.txt"
+}
+
+$AgeKey = Resolve-AgeKey
 
 # Resolve ADMIN_ROOT
 function Get-AdminRoot {
@@ -77,22 +95,32 @@ Write-Host "[OK] Source file: $SourceEnv ($secretCount entries)" -ForegroundColo
 # Step 4: Encrypt
 Write-Host "[INFO] Encrypting to vault..." -ForegroundColor Cyan
 
-$publicKey = & age-keygen -y $AgeKey 2>$null
-& age -e -r $publicKey -a -o $VaultFile $SourceEnv
+# secrets.ps1 -Encrypt merges into an existing vault, backs it up and verifies the
+# result. It fails without changing anything if stored keys would be lost.
+$secretsCmd = Join-Path $PSScriptRoot "secrets.ps1"
+$savedEnv = @($env:ADMIN_ROOT, $env:AGE_KEY_PATH)
+$savedEncoding = [Console]::OutputEncoding
+$plaintext = $null
+try {
+    $env:ADMIN_ROOT = $AdminRoot
+    $env:AGE_KEY_PATH = $AgeKey
+    $global:LASTEXITCODE = 0
+    & $secretsCmd -Encrypt $SourceEnv
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] Encryption failed. Vault and source .env not changed." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[OK] Vault written and verified: $VaultFile" -ForegroundColor Green
 
-Write-Host "[OK] Vault created: $VaultFile" -ForegroundColor Green
-
-# Step 5: Verify round-trip
-Write-Host "[INFO] Verifying round-trip integrity..." -ForegroundColor Cyan
-
-$decrypted = & age --decrypt -i $AgeKey $VaultFile 2>$null
-$original = Get-Content $SourceEnv -Raw
-
-if ($decrypted -join "`n" -eq $original.TrimEnd()) {
-    Write-Host "[OK] Round-trip verification PASSED" -ForegroundColor Green
-} else {
-    Write-Host "[ERROR] Round-trip verification FAILED!" -ForegroundColor Red
-    Write-Host "[WARN] Vault may be corrupted. Source .env NOT deleted." -ForegroundColor Yellow
+    # Step 5: Read back for the manifest
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $plaintext = (& $secretsCmd -Decrypt) -join "`n"
+} finally {
+    [Console]::OutputEncoding = $savedEncoding
+    $env:ADMIN_ROOT, $env:AGE_KEY_PATH = $savedEnv
+}
+if ([string]::IsNullOrWhiteSpace($plaintext)) {
+    Write-Host "[ERROR] Could not read the vault back. Source .env not changed." -ForegroundColor Red
     exit 1
 }
 
@@ -174,7 +202,7 @@ Write-Host "[INFO] All keys visible. Secret values stored only in vault.age" -Fo
 
 # Done
 Write-Host "`n=== Migration Complete ===" -ForegroundColor Green
-Write-Host "Vault:     $VaultFile ($secretCount secrets)"
+Write-Host "Vault:     $VaultFile ($secretCount from source)"
 Write-Host "Manifest:  $SourceEnv (keys visible, secrets empty)"
 Write-Host "Key:       $AgeKey"
 Write-Host ""

@@ -288,7 +288,8 @@ Run `secrets --status` to see which backend is active and whether auth succeeds.
 After migration, edits should go to Infisical (via dashboard or `infisical secrets set KEY=value`). The vault becomes read-only fallback. To re-sync vault from Infisical:
 
 ```bash
-# Export from Infisical to temp file, re-encrypt to vault
+# Export from Infisical to temp file, merge into vault
+# (keys deleted in Infisical stay in the vault; remove them with: secrets --edit)
 infisical export --projectId $PROJECT_ID --env prod --format=dotenv > /tmp/sync.env
 secrets --encrypt /tmp/sync.env
 rm /tmp/sync.env

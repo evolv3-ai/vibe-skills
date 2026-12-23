@@ -11,7 +11,7 @@
     .\secrets.ps1 -Export                   # KEY=value format
     .\secrets.ps1 -Source                   # PowerShell $env: format
     .\secrets.ps1 -Decrypt                  # Show vault plaintext
-    .\secrets.ps1 -Encrypt path.env         # Encrypt file to vault
+    .\secrets.ps1 -Encrypt path.env         # Add/update keys from a file (keeps the rest)
     .\secrets.ps1 -Status                   # Show backend status
     .\secrets.ps1 -Backend infisical -List  # Force Infisical backend
     .\secrets.ps1 -MigrateToInfisical       # Push vault -> Infisical
@@ -337,22 +337,125 @@ function Get-SecretExport {
     $lines | Where-Object { $_ -notmatch '^\s*#' -and $_ -notmatch '^\s*$' -and $_ -match '=' }
 }
 
+# Run age with raw UTF-8 on stdin/stdout. A PowerShell pipeline would re-encode
+# non-ASCII secrets, and a temp file would leave the vault on disk in plaintext.
+function Invoke-AgeText {
+    param([string]$Arguments, [string]$InputText)
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Command age -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = $utf8
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $reader = $proc.StandardOutput.ReadToEndAsync()
+    if ($InputText) {
+        $bytes = $utf8.GetBytes($InputText)
+        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+    }
+    $proc.StandardInput.Close()
+    $text = $reader.Result
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "age exited with code $($proc.ExitCode)" }
+    return $text
+}
+
+function Get-EnvLineKey {
+    param([string]$Line)
+    if ($Line -cmatch '^([^#=\s][^=\s]*)=') { return $matches[1] }
+    return ''
+}
+
+function Test-EnvLineBlank {
+    param([string]$Line)
+    return ($Line -replace '^[^=]*=') -match '^\s*(""|'''')?(\s+#.*)?\s*$'
+}
+
+# Encrypt a file into the vault. An existing vault is merged into, never replaced.
 function Invoke-EncryptFile {
     param([string]$InputFile)
-    if (-not (Test-Path $InputFile)) {
+    if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) {
         Write-Error "File not found: $InputFile"
         exit 1
     }
     Assert-AgeKey
-    $publicKey = & age-keygen -y $AgeKey 2>$null
-    & age -e -r $publicKey -a -o $VaultFile $InputFile
-    $count = (Get-Content $InputFile | Where-Object { $_ -match '=' -and $_ -notmatch '^\s*#' }).Count
-    Write-Host "Encrypted: $InputFile -> $VaultFile ($count secrets)"
+    $InputFile = (Resolve-Path -LiteralPath $InputFile).ProviderPath
+    $tmp = "$VaultFile.tmp.$PID"
+    try {
+        $publicKey = & age-keygen -y $AgeKey
+        if (-not $publicKey) { throw "Cannot read the public key from $AgeKey" }
+
+        # ReadAllLines drops any BOM and CRLF, which would hide keys from lookups
+        $incoming = [System.IO.File]::ReadAllLines($InputFile)
+        # Case-sensitive, unlike @{}
+        $have = New-Object 'System.Collections.Generic.Dictionary[string,bool]'
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($line in $incoming) {
+            $key = Get-EnvLineKey $line
+            if ($key) { $have[$key] = Test-EnvLineBlank $line } else { [void]$seen.Add($line) }
+        }
+        if ($have.Count -eq 0) { throw "No KEY=value lines in $InputFile" }
+
+        $merged = New-Object 'System.Collections.Generic.List[string]'
+        $vaultExists = Test-Path -LiteralPath $VaultFile
+        if ($vaultExists) {
+            try { $existing = Invoke-AgeText "--decrypt -i `"$AgeKey`" `"$VaultFile`"" }
+            catch { throw "Cannot decrypt existing $VaultFile, so its keys would be lost ($_)" }
+            $lost = @()
+            foreach ($line in ($existing.TrimEnd("`r", "`n") -split '\r?\n')) {
+                $key = Get-EnvLineKey $line
+                if (-not $key) {
+                    if (-not $seen.Contains($line)) { $merged.Add($line) }
+                } elseif (-not $have.ContainsKey($key)) {
+                    $merged.Add($line)
+                } elseif ($have[$key] -and -not (Test-EnvLineBlank $line)) {
+                    $lost += $key
+                }
+            }
+            if ($lost) {
+                throw "Input has no value for keys already stored: $($lost -join ', '). Remove those lines from the input"
+            }
+        }
+        foreach ($line in $incoming) { $merged.Add($line) }
+        $content = ($merged -join "`n") + "`n"
+
+        # Encrypt beside the vault and read it back before touching the vault
+        [void](Invoke-AgeText "-e -r $publicKey -a -o `"$tmp`"" $content)
+        if ((Invoke-AgeText "--decrypt -i `"$AgeKey`" `"$tmp`"") -cne $content) {
+            throw "Encrypted copy did not verify"
+        }
+
+        if ($vaultExists) {
+            $base = "$VaultFile.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            $backup = $base
+            $n = 1
+            while (Test-Path -LiteralPath $backup) { $backup = "$base-$n"; $n++ }
+            [System.IO.File]::Copy($VaultFile, $backup)
+            Write-Host "Backup: $backup"
+        }
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Write-Error "$_. Vault not changed."
+        exit 1
+    }
+    try {
+        [System.IO.File]::Copy($tmp, $VaultFile, $true)
+    } catch {
+        Write-Error "Could not write ${VaultFile}: $_. Restore it from the newest vault.age.bak-* file if needed."
+        exit 1
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    $total = @($merged | Where-Object { Get-EnvLineKey $_ }).Count
+    Write-Host "Encrypted: $InputFile -> $VaultFile ($($have.Count) from input, $total in vault)"
 }
 
 function Show-VaultStatus {
     Write-Host "Admin Secrets Status"
-    Write-Host ("─" * 36)
+    Write-Host ("-" * 36)
     Write-Host "Backend:     $SecretsBackend"
     Write-Host ""
 
@@ -429,7 +532,7 @@ Usage:
   .\secrets.ps1 -Export            - Export all secrets (KEY=value format)
   .\secrets.ps1 -Source            - Output for PowerShell env (set-item)
   .\secrets.ps1 -Decrypt           - Decrypt and display all secrets
-  .\secrets.ps1 -Encrypt FILE      - Encrypt plaintext file to vault
+  .\secrets.ps1 -Encrypt FILE      - Add/update keys from FILE (keeps the rest)
   .\secrets.ps1 -Status            - Show vault status and paths
   .\secrets.ps1 -Help              - Show this help
 
