@@ -149,6 +149,8 @@ $token = .\secrets.ps1 HCLOUD_TOKEN
 secrets --edit
 ```
 
+Before the vault is replaced, the new copy is checked to decrypt correctly and the previous vault is saved as `vault.age.bak-<timestamp>`. The vault stays unchanged if the editor fails, nothing was changed, or the result has no `KEY=value` lines. If the edit removes keys, their names (never values) are shown and you must confirm; without a terminal to ask on, the vault stays unchanged.
+
 ### Add new secret
 
 ```bash
