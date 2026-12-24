@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression test: `secrets --encrypt` / `secrets.ps1 -Encrypt` must never drop
-# keys that are already in the vault. Same for the migrate-to-vault scripts.
+# keys that are already in the vault. Same for the migrate-to-vault scripts
+# and for `secrets --edit` (bash only).
 #
 # Usage: test-secrets-encrypt.sh [bash|pwsh|winps]...   (default: bash, plus pwsh if installed)
 #   winps = Windows PowerShell 5.1 with the Windows age.exe, run from WSL
@@ -36,6 +37,61 @@ migrate() { # migrates $T/.env. HOME is redirected so the real satellite .env is
              'Set-Variable HOME $env:ADMIN_ROOT -Force; & "$env:ADMIN_ROOT\migrate-to-vault.ps1"; exit $LASTEXITCODE' ;;
   esac >"$T/out.log" 2>&1 </dev/null
 }
+edit() { # editor-script [stdin-file]; runs `secrets --edit` with that editor
+  HOME="$T" ADMIN_ROOT="$T" AGE_KEY_PATH="$T/key.txt" TMPDIR="$T" EDITOR="$1" \
+    "$SCRIPTS/secrets" --edit >"$T/out.log" 2>&1 <"${2:-/dev/null}"
+}
+edit_tty() { # editor-script answer; runs `secrets --edit` on a pseudo-terminal
+  printf '%s\n' "$2" | HOME="$T" ADMIN_ROOT="$T" AGE_KEY_PATH="$T/key.txt" TMPDIR="$T" EDITOR="$1" \
+    script -qec "$(printf '%q' "$SCRIPTS/secrets") --edit" /dev/null >"$T/out.log" 2>&1
+}
+editor() { # name body; writes an editor script that gets the file as "$1"
+  printf '#!/bin/sh\n%s\n' "$2" >"$T/$1"; chmod +x "$T/$1"
+}
+test_edit() {
+  echo "bash --edit:"
+  local n
+  SUM="$(cksum <"$T/vault.age")"; n="$(backups)"
+  editor ed-same 'true'
+  check "unchanged edit succeeds" edit "$T/ed-same"
+  check "unchanged edit leaves the vault" unchanged
+  check "unchanged edit makes no backup" test "$(backups)" = "$n"
+
+  editor ed-fail 'exit 3'
+  check "failed editor is refused" fails edit "$T/ed-fail"
+  check "failed editor leaves the vault" unchanged
+
+  editor ed-empty ': >"$1"'
+  check "empty result is refused" fails edit "$T/ed-empty"
+  check "empty result leaves the vault" unchanged
+  editor ed-blank 'printf "# only a comment\n\n" >"$1"'
+  check "result with no keys is refused" fails edit "$T/ed-blank"
+  check "no-key result leaves the vault" unchanged
+
+  editor ed-drop 'sed -i "/^GAMMA=/d" "$1"'
+  check "removing a key without a terminal is refused" fails edit "$T/ed-drop"
+  check "refusal names the removed key" grep -q GAMMA "$T/out.log"
+  check "refusal does not print its value" bash -c '! grep -q three "$1"' _ "$T/out.log"
+  check "refused removal leaves the vault" unchanged
+  check "refusals make no backups" test "$(backups)" = "$n"
+
+  editor ed-add 'printf "EDITED=yes\n" >>"$1"'
+  local before; before="$(vault | grep -c '^[^#=]*=')"
+  check "adding a key succeeds" edit "$T/ed-add"
+  check "added key is readable" value_is EDITED yes
+  check "edit keeps the other keys" key_count "$((before + 1))"
+  check "edit backs up the vault" test "$(backups)" = "$((n + 1))"
+
+  SUM="$(cksum <"$T/vault.age")"
+  edit_tty "$T/ed-drop" n
+  check "answering no on a terminal" grep -q "Vault not changed" "$T/out.log"
+  check "'no' leaves the vault" unchanged
+  check "answering yes on a terminal removes the key" edit_tty "$T/ed-drop" y
+  check "removed key is gone" bash -c '! age -d -i "$1/key.txt" "$1/vault.age" | grep -q "^GAMMA="' _ "$T"
+  check "removal keeps the other keys" key_count "$before"
+  check "removal backs up the vault" test "$(backups)" = "$((n + 2))"
+  check "no temp files left after edits" bash -c '[[ -z "$(find "$1" -name "*.tmp*" -o -name "vault-edit.*")" ]]' _ "$T"
+}
 env_has() { tr -d '\r' <"$T/.env" | grep -q "$1"; }
 vault() { age -d -i "$T/key.txt" "$T/vault.age"; }
 value_is() { [[ "$(vault | grep "^$1=" )" == "$1=$2" ]]; }
@@ -43,6 +99,7 @@ key_count() { [[ "$(vault | grep -c '^[^#=]*=')" == "$1" ]]; }
 backups() { find "$T" -name 'vault.age.bak-*' | wc -l | tr -d ' '; }
 no_leftovers() { [[ -z "$(find "$T" -name '*.tmp*')" ]]; }
 rejects() { ! encrypt "$1"; }
+fails() { ! "$@"; }
 unchanged() { [[ "$(cksum <"$T/vault.age")" == "$SUM" ]]; }
 
 run_mode() {
@@ -111,8 +168,9 @@ run_mode() {
   cp "$T/key.good" "$T/key.txt"
   check "refusals leave no backups" test "$(backups)" = "$n"
   check "no temp files left" no_leftovers
+  [[ "$MODE" == bash ]] && test_edit
 
-  local before; before="$(vault | grep -c '^[^#=]*=')"
+  local before; before="$(vault | grep -c '^[^#=]*=')"; n="$(backups)"
   printf 'ADMIN_DEVICE=box\nMIGRATED=secret-m\n' >"$T/.env"
   check "migrate succeeds with an existing vault" migrate
   check "migrate keeps existing keys" key_count "$((before + 2))"
