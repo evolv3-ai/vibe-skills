@@ -38,7 +38,7 @@ vibe-skills/
 │   │       ├── coolify-cli/       # Coolify CLI reference
 │   │       ├── kasm/              # Container-based VDI
 │   │       ├── openclaw/          # AI gateway (multi-LLM, multi-channel)
-│   │       └── cloudflare-cli/    # Cloudflare DNS management
+│   │       └── cloudflare-cli/    # Official Cloudflare cf CLI (+ coollabs cf legacy)
 │   └── tools/                     # Standalone utilities
 │       ├── .claude-plugin/
 │       │   └── plugin.json
