@@ -1,5 +1,7 @@
 # vibe-skills
 
+> **Maintenance mode:** This repo gets only security fixes and critical fixes. New skills and features go into its successor, DevAdmin (not yet public).
+
 **Owner**: [evolv3ai](https://evolv3.ai) | hello@evolv3.ai
 **License**: MIT
 
